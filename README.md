@@ -14,6 +14,15 @@ The robot carries medicines from the nurse station to patient rooms. It follows 
 
 ---
 
+## 🎥 Prototype test drive
+
+<p align="center">
+  <img src="docs/images/pill_robot_demo.gif" width="280" alt="Pill delivery robot test drive" />
+</p>
+<p align="center"><i>The 3D-printed PLA/PETG chassis (split-chassis joints, internal tray lip) on its first differential-drive test run · <a href="docs/images/pill_robot_demo.mp4">full video</a></i></p>
+
+---
+
 ## 🎯 The niche
 Existing hospital robots usually do just one of these things: line following, RFID navigation or advanced obstacle logic. This project **combines traditional IR line following with SVM-based dynamic obstacle classification and RFID room verification**, all on a student budget.
 
@@ -101,6 +110,7 @@ smart-pill-delivery-robot/
 ├── raspberry_pi/train_classifier.py               # trains SVM / Decision Tree
 ├── raspberry_pi/obstacle_bridge.py                # data logging + live classification
 ├── raspberry_pi/requirements.txt
+├── docs/images/                                   # demo GIF + test-drive video
 └── README.md
 ```
 
