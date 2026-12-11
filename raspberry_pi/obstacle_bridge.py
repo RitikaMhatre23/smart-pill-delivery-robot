@@ -30,7 +30,7 @@ def main():
     ap.add_argument("--model")
     ap.add_argument("--log", help="CSV file to append readings to")
     ap.add_argument("--label", choices=["S", "D"], help="label for logged data")
-    ap.add_argument("--go", type=int, help="dispatch robot to this ward index")
+    ap.add_argument("--go", type=int, help="dispatch robot to this room number")
     args = ap.parse_args()
 
     if args.log and not args.label:
@@ -60,7 +60,8 @@ def main():
                 continue
 
             if line.startswith("D:"):
-                d = float(line[2:])
+                # "D:<front>,<left>,<right>" - the SVM uses the front sensor
+                d = float(line[2:].split(",")[0])
                 window.append(d)
                 if writer:
                     writer.writerow([d, args.label, session])
@@ -73,7 +74,7 @@ def main():
                 mega.write(f"C:{cls}\n".encode())
                 print(f"Obstacle classified as {LABEL_NAMES[cls]}")
 
-            elif not line.startswith("D:"):
+            else:
                 print(f"[mega] {line}")
     except KeyboardInterrupt:
         pass
