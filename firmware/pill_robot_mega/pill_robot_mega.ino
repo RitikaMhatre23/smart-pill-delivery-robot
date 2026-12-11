@@ -1,59 +1,70 @@
 /*
- * Smart Pill Delivery Robot - Arduino Mega 2560 firmware
+ * Smart Pill Delivery Robot - Arduino Mega 2560 navigation firmware
  *
- * - Line following with 3 IR sensors
- * - Ward detection with MFRC522 RFID
- * - HC-SR04 obstacle distance streamed to Raspberry Pi ("D:<cm>")
- * - Pi replies with obstacle class: "C:S" (static) or "C:D" (dynamic)
- * - L298N differential drive
+ *  Step 1  Task initiation : nurse scans the room's RFID card at the nurse
+ *                            station (or the Pi sends "GO:<room>:<medId>")
+ *  Step 2  Corridor loop   : 5-sensor IR array + PID line following,
+ *                            3 x HC-SR04 (front/left/right) -> Raspberry Pi
+ *                            SVM classifies obstacle as static or dynamic
+ *  Step 3  Endpoint match  : MFRC522 reads the room-door tag -> stop,
+ *                            buzzer + LCD "Delivery for Room X"
  *
- * Serial (USB) to Pi: 115200 baud
- * Dispatch command from Pi / staff: "GO:<ward index>"
+ * Serial to Pi (115200):  Mega -> Pi  "D:<front>,<left>,<right>" @ 20 Hz
+ *                                     "REQ:CLASSIFY", "ARRIVED:<room>", ...
+ *                         Pi -> Mega  "C:S" | "C:D" | "GO:<room>[:<medId>]"
+ *
+ * Libraries: MFRC522, LiquidCrystal_I2C
  */
 #include <SPI.h>
 #include <MFRC522.h>
-#include <Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
 
 // ---------------- Pins ----------------
-// L298N
-const int ENA = 5, IN1 = 22, IN2 = 23;   // left motor
-const int ENB = 6, IN3 = 24, IN4 = 25;   // right motor
-// IR line sensors (LOW = black line on most modules)
-const int IR_LEFT = 30, IR_MID = 31, IR_RIGHT = 32;
-// Ultrasonic
-const int TRIG = 34, ECHO = 35;
-// RFID (SPI on Mega: MISO 50, MOSI 51, SCK 52)
+// L298N differential drive
+const int ENA = 5, IN1 = 22, IN2 = 23;      // left motor
+const int ENB = 6, IN3 = 24, IN4 = 25;      // right motor
+// 5-sensor IR line array (15 mm pitch), left -> right
+const int IR_PINS[5] = {30, 31, 32, 33, 34};
+// HC-SR04 x3
+const int TRIG_F = 36, ECHO_F = 37;
+const int TRIG_L = 38, ECHO_L = 39;
+const int TRIG_R = 40, ECHO_R = 41;
+// MFRC522 (SPI on Mega: MISO 50, MOSI 51, SCK 52)
 const int RFID_SS = 53, RFID_RST = 49;
-// Others
-const int BTN_CONFIRM = 40, BUZZER = 41, LATCH_SERVO = 9;
+// UI
+const int BUZZER = 42, BTN_CONFIRM = 43;
 
-// ---------------- Config ----------------
-const int BASE_SPEED = 150;
-const int TURN_SPEED = 110;
-const int OBSTACLE_CM = 25;
+// ---------------- Tuning ----------------
+const int   BASE_SPEED = 140;
+float       Kp = 35.0, Ki = 0.0, Kd = 18.0;   // PID on line position error
+const int   OBSTACLE_CM = 30;                 // front stop distance
+const int   SIDE_CM     = 12;                 // side clearance in 800 mm doors
 const unsigned long DYNAMIC_WAIT_MS = 8000;
 
-// Tag UIDs: index 0 = pharmacy, 1..n = wards (replace with your tags)
+// Room door tags: index 0 = nurse station, 1..n = rooms (replace with your UIDs)
 const byte NUM_TAGS = 4;
-byte WARD_TAGS[NUM_TAGS][4] = {
-  {0xDE, 0xAD, 0xBE, 0x01},   // 0 pharmacy
-  {0xDE, 0xAD, 0xBE, 0x02},   // 1 ward A
-  {0xDE, 0xAD, 0xBE, 0x03},   // 2 ward B
-  {0xDE, 0xAD, 0xBE, 0x04},   // 3 ward C
+byte TAGS[NUM_TAGS][4] = {
+  {0xDE, 0xAD, 0xBE, 0x00},   // 0 nurse station
+  {0xDE, 0xAD, 0xBE, 0x01},   // room 1
+  {0xDE, 0xAD, 0xBE, 0x02},   // room 2
+  {0xDE, 0xAD, 0xBE, 0x03},   // room 3
 };
 
-enum State { IDLE, FOLLOW_LINE, OBSTACLE, WAIT_DYNAMIC, BLOCKED, AT_WARD, RETURN };
-State state = IDLE;
-State resumeState = FOLLOW_LINE;
+enum State { IDLE, FOLLOW_LINE, OBSTACLE, WAIT_DYNAMIC, BLOCKED, AT_ROOM, RETURN };
+State state = IDLE, resumeState = FOLLOW_LINE;
 
 MFRC522 rfid(RFID_SS, RFID_RST);
-Servo latch;
-int targetTag = -1;
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+int targetRoom = -1;
+String medId = "";
 char obstacleClass = '?';
-unsigned long stateTimer = 0, lastDistSend = 0;
+float lastError = 0, integral = 0;
+unsigned long stateTimer = 0, lastSend = 0;
 String rx;
 
-// ---------------- Motors ----------------
+// ---------------- Helpers ----------------
 void drive(int left, int right) {
   digitalWrite(IN1, left >= 0);  digitalWrite(IN2, left < 0);
   digitalWrite(IN3, right >= 0); digitalWrite(IN4, right < 0);
@@ -62,58 +73,74 @@ void drive(int left, int right) {
 }
 void stopMotors() { drive(0, 0); }
 
-// ---------------- Sensors ----------------
-long readDistanceCm() {
-  digitalWrite(TRIG, LOW);  delayMicroseconds(2);
-  digitalWrite(TRIG, HIGH); delayMicroseconds(10);
-  digitalWrite(TRIG, LOW);
-  long dur = pulseIn(ECHO, HIGH, 25000);   // ~4 m timeout
-  return dur == 0 ? 400 : dur / 58;
+long readCm(int trig, int echo) {
+  digitalWrite(trig, LOW);  delayMicroseconds(2);
+  digitalWrite(trig, HIGH); delayMicroseconds(10);
+  digitalWrite(trig, LOW);
+  long d = pulseIn(echo, HIGH, 25000);
+  return d == 0 ? 400 : d / 58;
 }
 
-void followLine() {
-  bool L = digitalRead(IR_LEFT) == LOW;
-  bool M = digitalRead(IR_MID) == LOW;
-  bool R = digitalRead(IR_RIGHT) == LOW;
-  if (M && !L && !R)      drive(BASE_SPEED, BASE_SPEED);
-  else if (L && !R)       drive(-TURN_SPEED / 2, TURN_SPEED);
-  else if (R && !L)       drive(TURN_SPEED, -TURN_SPEED / 2);
-  else if (L && M && R)   drive(BASE_SPEED, BASE_SPEED);   // junction: go straight
-  else                    drive(TURN_SPEED / 2, TURN_SPEED / 2); // line lost: creep
+void lcdShow(const String &a, const String &b) {
+  lcd.clear(); lcd.setCursor(0, 0); lcd.print(a); lcd.setCursor(0, 1); lcd.print(b);
+}
+
+void beep(int n) {
+  for (int i = 0; i < n; i++) { digitalWrite(BUZZER, HIGH); delay(120); digitalWrite(BUZZER, LOW); delay(120); }
+}
+
+// Weighted line position: -2 (far left) .. +2 (far right); NAN if line lost
+float linePosition() {
+  const int w[5] = {-2, -1, 0, 1, 2};
+  int sum = 0, count = 0;
+  for (int i = 0; i < 5; i++) {
+    if (digitalRead(IR_PINS[i]) == LOW) { sum += w[i]; count++; }   // LOW = black tape
+  }
+  return count ? (float)sum / count : NAN;
+}
+
+void followLinePID() {
+  float pos = linePosition();
+  if (isnan(pos)) {                       // line lost: turn toward last known side
+    drive(lastError > 0 ? 110 : -60, lastError > 0 ? -60 : 110);
+    return;
+  }
+  float error = pos;
+  integral = constrain(integral + error, -50, 50);
+  float correction = Kp * error + Ki * integral + Kd * (error - lastError);
+  lastError = error;
+  drive(BASE_SPEED + correction, BASE_SPEED - correction);
 }
 
 int readTag() {
   if (!rfid.PICC_IsNewCardPresent() || !rfid.PICC_ReadCardSerial()) return -1;
   int found = -1;
-  for (byte t = 0; t < NUM_TAGS; t++) {
-    if (memcmp(rfid.uid.uidByte, WARD_TAGS[t], 4) == 0) { found = t; break; }
-  }
+  for (byte t = 0; t < NUM_TAGS; t++)
+    if (memcmp(rfid.uid.uidByte, TAGS[t], 4) == 0) { found = t; break; }
   rfid.PICC_HaltA();
   return found;
 }
 
-void beep(int times) {
-  for (int i = 0; i < times; i++) {
-    digitalWrite(BUZZER, HIGH); delay(120);
-    digitalWrite(BUZZER, LOW);  delay(120);
-  }
+void startDelivery(int room, const String &med) {
+  targetRoom = room; medId = med;
+  integral = 0; lastError = 0;
+  lcdShow("Delivering to", "Room " + String(room) + (med.length() ? " M:" + med : ""));
+  Serial.print("ACK:GO:"); Serial.println(room);
+  state = FOLLOW_LINE;
 }
 
-// ---------------- Serial ----------------
 void handleSerial() {
   while (Serial.available()) {
     char c = Serial.read();
-    if (c != '\n') { if (rx.length() < 32) rx += c; continue; }
+    if (c != '\n') { if (rx.length() < 40) rx += c; continue; }
     rx.trim();
-    if (rx.startsWith("GO:") && state == IDLE) {
-      targetTag = rx.substring(3).toInt();
-      if (targetTag > 0 && targetTag < NUM_TAGS) {
-        latch.write(0);              // lock compartment
-        state = FOLLOW_LINE;
-        Serial.print("ACK:GO:"); Serial.println(targetTag);
-      }
+    if (rx.startsWith("GO:") && state == IDLE) {          // GO:<room>[:<medId>]
+      int sep = rx.indexOf(':', 3);
+      int room = (sep < 0 ? rx.substring(3) : rx.substring(3, sep)).toInt();
+      String med = sep < 0 ? "" : rx.substring(sep + 1);
+      if (room > 0 && room < NUM_TAGS) startDelivery(room, med);
     } else if (rx.startsWith("C:")) {
-      obstacleClass = rx.charAt(2);  // 'S' or 'D'
+      obstacleClass = rx.charAt(2);                        // 'S' static | 'D' dynamic
     }
     rx = "";
   }
@@ -121,15 +148,15 @@ void handleSerial() {
 
 void setup() {
   Serial.begin(115200);
-  int outs[] = {ENA, IN1, IN2, ENB, IN3, IN4, TRIG, BUZZER};
+  int outs[] = {ENA, IN1, IN2, ENB, IN3, IN4, TRIG_F, TRIG_L, TRIG_R, BUZZER};
   for (int p : outs) pinMode(p, OUTPUT);
-  pinMode(IR_LEFT, INPUT); pinMode(IR_MID, INPUT); pinMode(IR_RIGHT, INPUT);
-  pinMode(ECHO, INPUT);
+  int ins[] = {ECHO_F, ECHO_L, ECHO_R};
+  for (int p : ins) pinMode(p, INPUT);
+  for (int p : IR_PINS) pinMode(p, INPUT);
   pinMode(BTN_CONFIRM, INPUT_PULLUP);
-  SPI.begin();
-  rfid.PCD_Init();
-  latch.attach(LATCH_SERVO);
-  latch.write(0);
+  SPI.begin(); rfid.PCD_Init();
+  lcd.init(); lcd.backlight();
+  lcdShow("Pill Delivery", "Scan room card");
   stopMotors();
   Serial.println("READY");
 }
@@ -137,37 +164,43 @@ void setup() {
 void loop() {
   handleSerial();
 
-  long dist = readDistanceCm();
-  if (millis() - lastDistSend > 50) {          // 20 Hz stream for the ML model
-    Serial.print("D:"); Serial.println(dist);
-    lastDistSend = millis();
+  long dF = readCm(TRIG_F, ECHO_F);
+  long dL = readCm(TRIG_L, ECHO_L);
+  long dR = readCm(TRIG_R, ECHO_R);
+  if (millis() - lastSend > 50) {                          // 20 Hz stream for the SVM
+    Serial.print("D:"); Serial.print(dF); Serial.print(',');
+    Serial.print(dL); Serial.print(','); Serial.println(dR);
+    lastSend = millis();
   }
 
   switch (state) {
-    case IDLE:
+    case IDLE: {                                           // Step 1: task initiation
       stopMotors();
+      int tag = readTag();
+      if (tag > 0) { beep(1); startDelivery(tag, ""); }    // nurse taps the room's card
       break;
+    }
 
     case FOLLOW_LINE:
-    case RETURN: {
-      if (dist < OBSTACLE_CM) {
+    case RETURN: {                                         // Step 2: corridor loop
+      if (dF < OBSTACLE_CM || dL < SIDE_CM || dR < SIDE_CM) {
         stopMotors();
-        resumeState = state;
-        obstacleClass = '?';
+        resumeState = state; obstacleClass = '?';
         Serial.println("REQ:CLASSIFY");
         stateTimer = millis();
         state = OBSTACLE;
         break;
       }
-      followLine();
+      followLinePID();
       int tag = readTag();
-      if (state == FOLLOW_LINE && tag == targetTag) {
+      if (state == FOLLOW_LINE && tag == targetRoom) {     // Step 3: endpoint match
         stopMotors(); beep(2);
-        latch.write(90);                       // unlock compartment
-        Serial.print("ARRIVED:"); Serial.println(tag);
-        state = AT_WARD;
+        lcdShow("Delivery for", "Room " + String(targetRoom));
+        Serial.print("ARRIVED:"); Serial.println(targetRoom);
+        state = AT_ROOM;
       } else if (state == RETURN && tag == 0) {
         stopMotors(); beep(1);
+        lcdShow("Back at station", "Scan room card");
         Serial.println("HOME");
         state = IDLE;
       }
@@ -176,31 +209,33 @@ void loop() {
 
     case OBSTACLE:
       stopMotors();
-      if (dist >= OBSTACLE_CM) { state = resumeState; break; }
-      if (obstacleClass == 'D') { stateTimer = millis(); state = WAIT_DYNAMIC; }
-      else if (obstacleClass == 'S' || millis() - stateTimer > 3000) {
-        beep(3); Serial.println("ALERT:BLOCKED"); state = BLOCKED;
+      if (dF >= OBSTACLE_CM && dL >= SIDE_CM && dR >= SIDE_CM) { state = resumeState; break; }
+      if (obstacleClass == 'D') {                          // person: pause and hold
+        lcdShow("Person ahead", "Waiting...");
+        stateTimer = millis(); state = WAIT_DYNAMIC;
+      } else if (obstacleClass == 'S' || millis() - stateTimer > 3000) {
+        beep(3); lcdShow("Path blocked", "Please clear");
+        Serial.println("ALERT:BLOCKED"); state = BLOCKED;
       }
       break;
 
-    case WAIT_DYNAMIC:                         // person passing: just wait
+    case WAIT_DYNAMIC:
       stopMotors();
-      if (dist >= OBSTACLE_CM) state = resumeState;
+      if (dF >= OBSTACLE_CM) state = resumeState;
       else if (millis() - stateTimer > DYNAMIC_WAIT_MS) { beep(3); state = BLOCKED; }
       break;
 
-    case BLOCKED:                              // static obstacle: wait for staff
+    case BLOCKED:                                          // static: halt until cleared
       stopMotors();
-      if (dist >= OBSTACLE_CM) state = resumeState;
+      if (dF >= OBSTACLE_CM) state = resumeState;
       break;
 
-    case AT_WARD:
+    case AT_ROOM:
       stopMotors();
-      if (digitalRead(BTN_CONFIRM) == LOW) {   // nurse confirms pickup
-        latch.write(0);
+      if (digitalRead(BTN_CONFIRM) == LOW) {               // nurse confirms pickup
         Serial.println("DELIVERED");
-        beep(1);
-        delay(500);
+        lcdShow("Delivered", "Returning...");
+        beep(1); delay(500);
         state = RETURN;
       }
       break;
